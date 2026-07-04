@@ -1,0 +1,7 @@
+langchain
+langchain-community
+langchain-chroma
+langchain-google-genai
+unstructured[pdf]
+python-dotenv
+streamlit

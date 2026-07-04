@@ -1,0 +1,21 @@
+# Created by venv; see https://docs.python.org/3/library/venv.html
+
+
+.env
+
+dbv2/
+
+docs/
+
+chunk_debug.txt
+
+__pycache__/
+*.pyc
+
+venv/
+env/
+
+
+.streamlit/
+
+.DS_Store
