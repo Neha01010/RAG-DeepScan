@@ -2,6 +2,8 @@ langchain
 langchain-community
 langchain-chroma
 langchain-google-genai
+langchain-ollama
 unstructured[pdf]
 python-dotenv
 streamlit
+llm-guard

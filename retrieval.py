@@ -12,20 +12,8 @@ load_dotenv()
 DB_DIR = "dbv2/chroma_db"
 EMBEDDING_MODEL = "nomic-embed-text"
 
-# CPU-only: model size is roughly linear with latency, so smaller wins big here.
-# llama3.1:8b was noticeably better quality but too slow on CPU — 3B is the right tradeoff.
-# Worth A/B testing qwen2.5:3b too, it's often better-per-size than llama3.2.
 LLM_MODEL = "gemini-2.5-flash"
 
-# On CPU, num_ctx directly drives compute cost even if your prompt is short.
-# Don't blanket-set a large number — size it to what the prompt actually needs.
-MIN_CTX = 2048
-MAX_CTX = 4096
-
-# Ollama doesn't always use all cores by default on CPU-only setups.
-NUM_THREADS = os.cpu_count()
-
-# Must match the prefix convention used at ingestion time for nomic-embed-text
 EMBED_QUERY_PREFIX = "search_query: "
 
 SYSTEM_PROMPT = """You are a precise research assistant answering questions about a technical document.
@@ -40,7 +28,6 @@ Rules:
 
 
 def get_vector_store():
-    """Load the pre-existing ChromaDB vector store safely"""
     if not os.path.exists(DB_DIR):
         raise FileNotFoundError(
             f"Vector database not found at '{DB_DIR}'. "
@@ -53,16 +40,6 @@ def get_vector_store():
 
 
 def retrieve_chunks(db, query: str, k: int = 4, use_mmr: bool = True):
-    """
-    Retrieve relevant chunks.
-    - k=4 balances coverage against prompt length: with max_characters=3000
-      chunks, k=3 was too small to guarantee the right section is in the
-      candidate set, but on CPU every extra chunk adds real prefill latency —
-      raise back to 5-6 only if you see answers missing information.
-    - MMR (max marginal relevance) reduces redundant near-duplicate chunks
-      competing for the same slot, which matters a lot with title-based chunking.
-    - Also returns similarity scores so you can debug relevance at the console.
-    """
     prefixed_query = EMBED_QUERY_PREFIX + query
 
     if use_mmr:
@@ -72,7 +49,6 @@ def retrieve_chunks(db, query: str, k: int = 4, use_mmr: bool = True):
         )
         chunks = retriever.invoke(prefixed_query)
     else:
-        # similarity_score_threshold lets you filter out weak/irrelevant matches
         retriever = db.as_retriever(
             search_type="similarity_score_threshold",
             search_kwargs={"k": k, "score_threshold": 0.3},
@@ -88,16 +64,6 @@ def retrieve_chunks(db, query: str, k: int = 4, use_mmr: bool = True):
 
 
 def build_context_block(chunks, max_chars_per_chunk: int = 2500) -> str:
-    """
-    Build the CONTENT block for the prompt. Falls back to page_content if
-    original_content metadata is missing instead of silently dropping the
-    chunk entirely (the old code did this and could feed the LLM fewer
-    sources than were actually retrieved, with no warning).
-
-    max_chars_per_chunk truncates each chunk's raw text before it hits the
-    prompt — full 3000-char chunks aren't usually needed and directly add to
-    CPU prefill time. Raise this if you notice answers cutting off mid-fact.
-    """
     context = ""
     for i, chunk in enumerate(chunks):
         context += f"\n--- Source {i+1} ---\n"
@@ -112,7 +78,6 @@ def build_context_block(chunks, max_chars_per_chunk: int = 2500) -> str:
         else:
             raw_text, tables_md = None, []
 
-        # fallback: never silently skip a retrieved chunk
         text = (raw_text or chunk.page_content)[:max_chars_per_chunk]
         context += f"TEXT: {text}\n"
 
@@ -122,49 +87,26 @@ def build_context_block(chunks, max_chars_per_chunk: int = 2500) -> str:
     return context
 
 
-def estimate_num_ctx(prompt: str, min_ctx: int = MIN_CTX, max_ctx: int = MAX_CTX) -> int:
-    """
-    Rough token estimate (~1.4 tokens/word for English technical text) so
-    num_ctx is sized to the actual prompt instead of a blanket large value.
-    On CPU this matters a lot: Ollama allocates compute proportional to
-    num_ctx regardless of how much of it is actually used.
-    """
-    approx_tokens = int(len(prompt.split()) * 1.4)
-    return min(max_ctx, max(min_ctx, approx_tokens + 512))  # +512 headroom for the answer itself
+
 
 
 def generate_final_answer(chunks, query: str, stream: bool = True) -> str:
-    """
-    Generate final answer using retrieved text and tables.
-
-    stream=True prints tokens as they're generated. This doesn't reduce total
-    CPU time, but on CPU (where generation can take many seconds) it makes a
-    real difference in *felt* latency — you see output immediately instead of
-    staring at a blank screen until the whole response is ready.
-    """
+    
     try:
         context = build_context_block(chunks)
         user_prompt = f"Question: {query}\n\nCONTENT TO ANALYZE:\n{context}"
 
-        # size num_ctx to the actual prompt instead of a fixed large value
-        ctx_size = estimate_num_ctx(SYSTEM_PROMPT + user_prompt)
 
-        llm = ChatGoogleGenerativeAI(
-            model="gemini-2.5-flash", # Or your preferred model like gemini-2.5-pro
-            temperature=0
-        )
+        llm = ChatGoogleGenerativeAI(model="gemini-2.5-flash", temperature=0)
 
-        messages = [
-            SystemMessage(content=SYSTEM_PROMPT),
-            HumanMessage(content=user_prompt),
-        ]
+        messages = [SystemMessage(content=SYSTEM_PROMPT),HumanMessage(content=user_prompt),]
 
         if stream:
             full_text = ""
             for chunk in llm.stream(messages):
                 print(chunk.content, end="", flush=True)
                 full_text += chunk.content
-            print()  # newline after streaming finishes
+            print()  
             return full_text
         else:
             response = llm.invoke(messages)
@@ -175,11 +117,9 @@ def generate_final_answer(chunks, query: str, stream: bool = True) -> str:
         return "Sorry, I encountered an error while generating the answer."
 
 
-# ==========================================
-# MAIN QUERY ENTRY POINT
-# ==========================================
-def ask_study_buddy(query: str, num_chunks: int = 6) -> str:
-    """The central function to query your RAG database"""
+
+def deep_scan(query: str, num_chunks: int = 6) -> str:
+ 
     print(f"Searching database for: '{query}'")
 
     db = get_vector_store()
@@ -192,9 +132,7 @@ def ask_study_buddy(query: str, num_chunks: int = 6) -> str:
     return final_answer
 
 
-# ==========================================
-# TEST EXECUTION
-# ==========================================
+
 if __name__ == "__main__":
     test_queries = [
         "What are the two main components of the Transformer architecture?",
@@ -206,6 +144,5 @@ if __name__ == "__main__":
     for q in test_queries:
         print("\n" + "=" * 60)
         print(f"Q: {q}\n")
-        # generate_final_answer streams tokens to console directly when stream=True,
-        # so no need to print `answer` again here.
-        answer = ask_study_buddy(q)
+
+        answer = deep_scan(q)
